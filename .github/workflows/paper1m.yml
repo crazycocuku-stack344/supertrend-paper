@@ -1,0 +1,298 @@
+name: paper-1m
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: paper-1m
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Izle ve sanal islem yap
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC_1M || secrets.NTFY_TOPIC }}
+          COINS_1M: ${{ vars.COINS_1M }}
+          POLL: "5"
+        run: |
+          cat > paper1m.py <<'PYEOF'
+          import csv
+          import json
+          import os
+          import re
+          import sys
+          import time
+
+          import requests
+
+          BASE = os.getenv("BINANCE_BASE", "https://data-api.binance.vision")
+          INTERVAL = "1m"
+          ATR_PERIOD = int(os.getenv("ST_PERIOD", "10"))
+          MULTIPLIER = float(os.getenv("ST_MULT", "3"))
+          NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
+          NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh")
+          DURATION = int(os.getenv("DURATION", "270"))
+          POLL = int(os.getenv("POLL", "5"))
+          START_CASH = float(os.getenv("START_CASH", "1000"))  # toplam sanal kasa (USDT ~ dolar)
+          FEE = float(os.getenv("FEE", "0.001"))               # islem basina komisyon (%0.1)
+          SLIPPAGE = float(os.getenv("SLIPPAGE", "0.0005"))    # kayma tahmini (%0.05)
+          STATE_FILE = "paper2_state.json"
+          TRADES_FILE = "paper_trades.csv"
+          REPORT_FILE = "rapor.txt"
+
+
+          def supertrend(highs, lows, closes, period, mult):
+              n = len(closes)
+              tr = [highs[0] - lows[0]]
+              for i in range(1, n):
+                  tr.append(max(highs[i] - lows[i],
+                                abs(highs[i] - closes[i - 1]),
+                                abs(lows[i] - closes[i - 1])))
+              atr = [0.0] * n
+              atr[period - 1] = sum(tr[:period]) / period
+              for i in range(period, n):
+                  atr[i] = (atr[i - 1] * (period - 1) + tr[i]) / period
+              upper = [0.0] * n
+              lower = [0.0] * n
+              direction = [1] * n
+              for i in range(period - 1, n):
+                  hl2 = (highs[i] + lows[i]) / 2
+                  bu = hl2 + mult * atr[i]
+                  bl = hl2 - mult * atr[i]
+                  if i == period - 1:
+                      upper[i], lower[i] = bu, bl
+                      direction[i] = 1
+                      continue
+                  upper[i] = bu if (bu < upper[i - 1] or closes[i - 1] > upper[i - 1]) else upper[i - 1]
+                  lower[i] = bl if (bl > lower[i - 1] or closes[i - 1] < lower[i - 1]) else lower[i - 1]
+                  if direction[i - 1] == -1 and closes[i] > upper[i - 1]:
+                      direction[i] = 1
+                  elif direction[i - 1] == 1 and closes[i] < lower[i - 1]:
+                      direction[i] = -1
+                  else:
+                      direction[i] = direction[i - 1]
+              return direction
+
+
+          def analyze(symbol):
+              """Sadece KAPANMIS 1dk mumlara gore durum: (yon, onceki_yon, guncel_fiyat, kapanan_mum_acilis)."""
+              try:
+                  r = requests.get(f"{BASE}/api/v3/klines",
+                                   params={"symbol": symbol, "interval": INTERVAL, "limit": 200},
+                                   timeout=15)
+                  r.raise_for_status()
+                  k = r.json()
+                  if len(k) < ATR_PERIOD + 6:
+                      return None
+                  live = float(k[-1][4])   # islem fiyati: su anki fiyat
+                  k = k[:-1]               # acik (kapanmamis) mumu at, sadece kapanmislara bak
+                  highs = [float(x[2]) for x in k]
+                  lows = [float(x[3]) for x in k]
+                  closes = [float(x[4]) for x in k]
+                  d = supertrend(highs, lows, closes, ATR_PERIOD, MULTIPLIER)
+                  return d[-1], d[-2], live, k[-1][0]
+              except Exception as e:
+                  print(f"hata {symbol}: {e}", file=sys.stderr)
+                  return None
+
+
+          def usdtry():
+              try:
+                  r = requests.get(f"{BASE}/api/v3/ticker/price", params={"symbol": "USDTTRY"}, timeout=10)
+                  r.raise_for_status()
+                  return float(r.json()["price"])
+              except Exception as e:
+                  print(f"USDTTRY alinamadi: {e}", file=sys.stderr)
+                  return None
+
+
+          def new_state():
+              return {"cash": START_CASH, "pos": {}, "last_buy": {}, "trades": 0, "wins": 0,
+                      "pnl": 0.0, "start_rate": None, "started": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())}
+
+
+          def trade(st, sym, n_symbols, d_last, d_prev, price, candle):
+              """Yesile donunce AL (bos kasadan, bos slot sayisina bolerek), kirmiziya donunce SAT."""
+              pos = st["pos"].get(sym)
+              if pos is None and d_last == 1 and d_prev == -1 and st["last_buy"].get(sym) != candle:
+                  free_slots = n_symbols - len(st["pos"])
+                  invest = st["cash"] / free_slots if free_slots > 0 else 0
+                  if invest < 5:
+                      return None
+                  fill = price * (1 + SLIPPAGE)
+                  qty = invest * (1 - FEE) / fill
+                  st["cash"] -= invest
+                  st["pos"][sym] = {"qty": qty, "entry_cash": invest, "entry_price": fill}
+                  st["last_buy"][sym] = candle
+                  return ("AL", fill, qty, 0.0, invest)
+              if pos is not None and d_last == -1:
+                  fill = price * (1 - SLIPPAGE)
+                  proceeds = pos["qty"] * fill * (1 - FEE)
+                  pnl = proceeds - pos["entry_cash"]
+                  st["cash"] += proceeds
+                  st["trades"] += 1
+                  st["wins"] += 1 if pnl > 0 else 0
+                  st["pnl"] += pnl
+                  del st["pos"][sym]
+                  return ("SAT", fill, pos["qty"], pnl, pos["entry_cash"])
+              return None
+
+
+          def equity(st, last_price):
+              return st["cash"] + sum(p["qty"] * last_price.get(s, p["entry_price"]) for s, p in st["pos"].items())
+
+
+          def report(st, last_price, rate):
+              eq = equity(st, last_price)
+              kar = eq - START_CASH
+              lines = [f"Baslangic: {st['started']}",
+                       f"Kasa: {eq:.2f} USDT  (baslangic {START_CASH:.0f})",
+                       f"Kar/Zarar: {kar:+.2f} USDT  ({kar / START_CASH * 100:+.2f}%)"]
+              if rate:
+                  lines.append(f"Yaklasik TL: {eq * rate:,.0f} TL  (kar/zarar {kar * rate:+,.0f} TL, kur {rate:.2f})")
+              lines.append(f"Kapanan islem: {st['trades']}  (kazanan {st['wins']})")
+              if st["pos"]:
+                  lines.append("Acik pozisyon: " + ", ".join(
+                      f"{s.replace('USDT', '')} ({(last_price.get(s, p['entry_price']) / p['entry_price'] - 1) * 100:+.2f}%)"
+                      for s, p in st["pos"].items()))
+              else:
+                  lines.append("Acik pozisyon: yok")
+              return "\n".join(lines)
+
+
+          def load_state():
+              try:
+                  with open(STATE_FILE, encoding="utf-8") as f:
+                      return json.load(f)
+              except Exception:
+                  return None
+
+
+          def save_state(state):
+              with open(STATE_FILE, "w", encoding="utf-8") as f:
+                  json.dump(state, f, indent=1, sort_keys=True)
+
+
+          def log_trade(symbol, side, price, qty, pnl):
+              new = not os.path.exists(TRADES_FILE)
+              with open(TRADES_FILE, "a", newline="", encoding="utf-8") as f:
+                  w = csv.writer(f)
+                  if new:
+                      w.writerow(["zaman_utc", "coin", "yon", "fiyat", "miktar", "pnl_usdt"])
+                  w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()), symbol, side,
+                              f"{price:.8g}", f"{qty:.8g}", f"{pnl:.4f}"])
+
+
+          def notify(title, body):
+              if not NTFY_TOPIC:
+                  print("NTFY_TOPIC yok, bildirim atilmadi.")
+                  return
+              try:
+                  r = requests.post(f"{NTFY_SERVER}/{NTFY_TOPIC}",
+                                    data=body.encode("utf-8"),
+                                    headers={"Title": title.encode("utf-8"), "Tags": "money_with_wings"},
+                                    timeout=20)
+                  r.raise_for_status()
+              except Exception as e:
+                  print(f"ntfy hata: {e}", file=sys.stderr)
+
+
+          def main():
+              raw = os.getenv("COINS_1M", "")
+              coins = []
+              for c in re.split(r"[\s,;]+", raw.upper()):
+                  c = c.strip()
+                  if c.endswith("USDT"):
+                      c = c[:-4]
+                  if c:
+                      coins.append(c)
+              if not coins:
+                  print("COINS_1M bos. Settings > Secrets and variables > Actions > Variables bolumune COINS_1M ekle (ornek: ALLO,KAT,EDEN).")
+                  return
+
+              r = requests.get(f"{BASE}/api/v3/exchangeInfo", timeout=30)
+              r.raise_for_status()
+              exist = {s["symbol"] for s in r.json()["symbols"]
+                       if s["quoteAsset"] == "USDT" and s["status"] == "TRADING"}
+              symbols = [c + "USDT" for c in coins if c + "USDT" in exist]
+              bad = [c for c in coins if c + "USDT" not in exist]
+              if bad:
+                  print("Binance'te USDT paritesi bulunamadi:", ", ".join(bad))
+              if not symbols:
+                  return
+              print("Izlenen (SANAL islem):", ", ".join(symbols))
+
+              state = load_state() or new_state()
+              rate = usdtry()
+              if state.get("start_rate") is None and rate:
+                  state["start_rate"] = rate
+
+              end = time.time() + DURATION
+              last_price = {}
+              traded = False
+              while True:
+                  for s in symbols:
+                      res = analyze(s)
+                      if not res:
+                          continue
+                      d_last, d_prev, price, candle = res
+                      last_price[s] = price
+                      ev = trade(state, s, len(symbols), d_last, d_prev, price, candle)
+                      if ev:
+                          side, fill, qty, pnl, amount = ev
+                          name = s.replace("USDT", "")
+                          traded = True
+                          log_trade(s, side, fill, qty, pnl)
+                          save_state(state)
+                          eq = equity(state, last_price)
+                          tl = f" (~{eq * rate:,.0f} TL)" if rate else ""
+                          if side == "AL":
+                              body = f"{name}  {fill:.8g}\nSanal alim: {amount:.2f} USDT\nKasa: {eq:.2f} USDT{tl}"
+                          else:
+                              body = (f"{name}  {fill:.8g}\nIslem kari: {pnl:+.2f} USDT\n"
+                                      f"Toplam kar: {state['pnl']:+.2f} USDT  ({state['wins']}/{state['trades']} kazanc)\n"
+                                      f"Kasa: {eq:.2f} USDT{tl}")
+                          print(side, s, fill, pnl)
+                          notify(f"SANAL {side}: {name}", body)
+                  if time.time() + POLL >= end:
+                      break
+                  time.sleep(POLL)
+
+              save_state(state)
+              text = report(state, last_price, rate)
+              print(text)
+              # rapor dosyasini saatte bir (ve islem olunca) guncelle, repoyu gereksiz doldurmasin
+              if traded or time.gmtime().tm_min < 5 or not os.path.exists(REPORT_FILE):
+                  with open(REPORT_FILE, "w", encoding="utf-8") as f:
+                      f.write(text + "\n")
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python paper1m.py
+      - name: sonuclari kaydet
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add paper2_state.json paper_trades.csv rapor.txt 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "paper trade guncelle [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase && git push && break
+              sleep 5
+            done
+          fi
