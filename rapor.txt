@@ -1,6 +1,6 @@
 Baslangic: 2026-12-10 01:41 UTC
-Kasa: 1055.48 USDT  (baslangic 1000)
-Kar/Zarar: +55.48 USDT  (+5.55%)
-Yaklasik TL: 53,924 TL  (kar/zarar +2,834 TL, kur 51.09)
+Kasa: 1055.23 USDT  (baslangic 1000)
+Kar/Zarar: +55.23 USDT  (+5.52%)
+Yaklasik TL: 53,996 TL  (kar/zarar +2,826 TL, kur 51.17)
 Kapanan islem: 1  (kazanan 1)
-Acik pozisyon: yok
+Acik pozisyon: ALLO (+0.03%)
